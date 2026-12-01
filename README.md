@@ -7,7 +7,7 @@
 
 -parse_into_dataframe_YESslices.py aggregrates data per image slice (also has the 3D glcm functions)
 
--fanalyze_dataframe.ipynb runs test plots on exported full .csv dataframe
+-analyze_dataframe.ipynb runs test plots on exported full .csv dataframe
 
 -RF_regression.py trains random forest regressor on .csv dataframe to separate given condition and ranks importance of features (assembled from the different software outputs)
 
@@ -194,12 +194,11 @@ uv run python -m unittest discover -s tests -v
 
 | Channel | Excitation | Label |
 |---|---|---|
-| NucBlue | 800 nm | Cell nuclei |
-| Fluorescent collagen | 800 nm | No-SHG collagen marker |
+| NucBlue or GFP | 800 nm | Cell nuclei or cytoplasm |
+| Fluorescent collagen | 800 nm | Collagen marker |
 | SHG collagen | 890 nm | Forward/backward SHG |
 
-- **740 nm** z-stacks also acquired **before and after** the main time-series as a cell position reference.
-- Preset name: `3ch-back` — 3-channel collection with backward SHG geometry. *(details TBD)*
+- **740 nm** some datasets had z-stacks also acquired **before and after** the main time-series as a cell position reference.
 
 ---
 
@@ -212,13 +211,13 @@ uv run python -m unittest discover -s tests -v
 - Apply background subtraction; encode background value in filename
 - Add `tX_sX` suffix for time index and z-slice index
 
-**Reference:** `serp.mm-timestack.m` (MATLAB serpentine time-stack utility)
+**Reference:** `serp.mm-timestack.m` (MATLAB time-stack utility)
 
 ---
 
 ## Step 2 — ROI Masking
 
-**Masks defined manually in ImageJ** (`.ijm` macro) based on the 740 nm z-stack at the final time point.
+**Masks defined in ImageJ** (`.ijm` macro) based on cell signal images.
 
 Three concentric area regions per field:
 
@@ -230,6 +229,8 @@ Three concentric area regions per field:
 
 **Script:** `apply_aramask.py` — applies A0/A1/A2 masks to preprocessed images.
 
+**Script:** 'trackmatecsv_3dmask.py — creates 3d mask for images
+
 ---
 
 ## Step 3 — 3D GLCM Texture Analysis
@@ -237,8 +238,8 @@ Three concentric area regions per field:
 **Script:** MATLAB (`glcm_3d_attempt.m`), derived from [VGLCM-TOP](https://github.com/Pedram-Parnianpour/VGLCM-TOP-3D-Texture-Analysis)
 
 - Run on server (memory-intensive)
-- Stack split into **4 quadrants** to fit in memory, then recombined with `combine_quadimag.py`
-- Outputs: `.mat` cache + per-feature `.tif` stacks
+- *old* (now runs on full 512x512 image) Stack split into **4 quadrants** to fit in memory, then recombined with `combine_quadimag.py`
+- Outputs: `.mat` cache + per-feature `.tif` stacks with lossless compression
 - TOP variant: three orthogonal planes; orthogonal-plane slices removed from output
 - Kernel parameters (distance, neighborhood size, quantization level) encoded in output filename by Helen
 - Applied independently to A0, A1, A2 masked images
@@ -287,7 +288,8 @@ Uses `scyjava` for ImageJ interop.
 |---|---|
 | `parse_into_dataframe_YESslices.py` | Aggregate all outputs per z-slice |
 | `parse_into_dataframe_NOslices.py` | Aggregate all outputs as stack summary |
-| `fanalyze_dataframe.ipynb` | Exploratory plots on exported `.csv` |
+| 'trackmate_3dglcm_dataframe.py | creates dataframe with 3d data mask |
+| `analyze_dataframe.ipynb` | Exploratory plots on exported `.csv` |
 | `RF_regression.py` | Random forest regressor to separate conditions and rank feature importance |
 
 
