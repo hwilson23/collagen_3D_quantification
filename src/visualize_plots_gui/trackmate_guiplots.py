@@ -638,6 +638,7 @@ class CollagenViewerApp(tk.Tk):
         self.t_var = tk.IntVar(value=0)
         self.plot_selection_var = tk.StringVar(value="")
         self._plot_point_rows = {}
+        self._plot_hover_annotation = None
         self.user_z = tk.IntVar(value=46)
         self.user_t = tk.IntVar(value=25)
         self.radii = list(DEFAULT_RADII)
@@ -1071,6 +1072,7 @@ class CollagenViewerApp(tk.Tk):
         ttk.Label(plot_frame, textvariable=self.plot_selection_var).pack(fill="x", padx=5)
         self.canvas_plot.get_tk_widget().pack(fill="both", expand=True)
         self.canvas_plot.mpl_connect("pick_event", self._on_plot_point_pick)
+        self.canvas_plot.mpl_connect("motion_notify_event", self._on_plot_hover)
 
         # Setup combo items
         positions = self.image_lib.positions() if self.image_lib else ["Pos0"]
@@ -1329,6 +1331,65 @@ class CollagenViewerApp(tk.Tk):
         self._refresh_images()
         self._refresh_plots()
 
+    def _on_plot_hover(self, event):
+        annotation = self._plot_hover_annotation
+        if annotation is None:
+            return
+
+        hovered_row = None
+        for artist, point_rows in self._plot_point_rows.items():
+            if artist.axes is not event.inaxes:
+                continue
+            ax = artist.axes
+            contains, details = artist.contains(event)
+            indices = details.get("ind", [])
+            if not contains or not len(indices):
+                continue
+
+            indices = np.asarray(indices, dtype=int)
+            x_data = np.asarray(artist.get_xdata())[indices]
+            y_data = np.asarray(artist.get_ydata())[indices]
+            xy = np.column_stack((x_data, y_data))
+            display_xy = ax.transData.transform(xy)
+            mouse_xy = np.array([event.x, event.y])
+            point_index = int(indices[np.argmin(np.sum((display_xy - mouse_xy) ** 2, axis=1))])
+            if point_index < len(point_rows):
+                hovered_row = point_rows.iloc[point_index]
+                break
+
+        if hovered_row is None or pd.isna(hovered_row["timepoint"]):
+            if annotation.get_visible():
+                annotation.set_visible(False)
+                self.canvas_plot.draw_idle()
+            return
+
+        timepoint = hovered_row["timepoint"]
+        display_timepoint = (
+            str(int(timepoint))
+            if float(timepoint).is_integer()
+            else str(timepoint)
+        )
+        tooltip_text = (
+            f"Timepoint: {display_timepoint}\n"
+            f"Cell: {clean_cell_id(hovered_row['cell'])}\n"
+            f"Radius: {hovered_row['mask_type']} | R: {hovered_row['neighbor3d']}"
+        )
+        figure_x, figure_y = self.fig_plot.transFigure.inverted().transform(
+            (event.x, event.y)
+        )
+        figure_x = min(max(figure_x + 0.015, 0.01), 0.76)
+        figure_y = min(max(figure_y + 0.015, 0.02), 0.88)
+        changed = (
+            not annotation.get_visible()
+            or annotation.get_text() != tooltip_text
+            or annotation.get_position() != (figure_x, figure_y)
+        )
+        annotation.set_position((figure_x, figure_y))
+        annotation.set_text(tooltip_text)
+        annotation.set_visible(True)
+        if changed:
+            self.canvas_plot.draw_idle()
+
     def _refresh_plots(self, event=None):
         if self.grouped_df is None or self.grouped_df.empty:
             return
@@ -1347,6 +1408,18 @@ class CollagenViewerApp(tk.Tk):
 
         self.fig_plot.clear()
         self._plot_point_rows = {}
+        self._plot_hover_annotation = self.fig_plot.text(
+            0,
+            0,
+            "",
+            transform=self.fig_plot.transFigure,
+            verticalalignment="bottom",
+            fontsize=8,
+            zorder=1000,
+            clip_on=False,
+            bbox={"boxstyle": "round,pad=0.3", "fc": "white", "alpha": 0.95},
+        )
+        self._plot_hover_annotation.set_visible(False)
 
         n_radii = len(self.radii)
         if n_radii == 0:
