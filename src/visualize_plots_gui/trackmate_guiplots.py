@@ -636,6 +636,8 @@ class CollagenViewerApp(tk.Tk):
         self.all_R_var = tk.BooleanVar(value=False)
         self.z_var = tk.IntVar(value=0)
         self.t_var = tk.IntVar(value=0)
+        self.plot_selection_var = tk.StringVar(value="")
+        self._plot_point_rows = {}
         self.user_z = tk.IntVar(value=46)
         self.user_t = tk.IntVar(value=25)
         self.radii = list(DEFAULT_RADII)
@@ -1066,7 +1068,9 @@ class CollagenViewerApp(tk.Tk):
 
         self.fig_plot = Figure(figsize=(12, 3), dpi=100)
         self.canvas_plot = FigureCanvasTkAgg(self.fig_plot, master=plot_frame)
+        ttk.Label(plot_frame, textvariable=self.plot_selection_var).pack(fill="x", padx=5)
         self.canvas_plot.get_tk_widget().pack(fill="both", expand=True)
+        self.canvas_plot.mpl_connect("pick_event", self._on_plot_point_pick)
 
         # Setup combo items
         positions = self.image_lib.positions() if self.image_lib else ["Pos0"]
@@ -1212,8 +1216,9 @@ class CollagenViewerApp(tk.Tk):
         return masks_by_radius
 
     def _refresh_images(self):
-        print("Refreshing images...")
+        print("Refreshing images...", flush=True)
         if not self.image_lib:
+            print("Image refresh skipped: image library is not initialized.", flush=True)
             return
         pos = self.current_pos.get()
         t = self.t_var.get()
@@ -1225,16 +1230,27 @@ class CollagenViewerApp(tk.Tk):
         channel_overrides = {"texture": texture_kw or None}
 
         selected_cells = self._get_selected_cells()
+        print(
+            f"Image refresh state: position={pos!r}, timepoint={t}, z={z}, "
+            f"feature={current_feature!r}, R={current_R!r}, "
+            f"selected_cells={len(selected_cells)}",
+            flush=True,
+        )
+        print("Building cell-mask overlays...", flush=True)
         masks_by_radius = self._build_masks(pos, t, z, selected_cells)
+        print(f"Mask overlays built for radii: {list(masks_by_radius)}", flush=True)
 
         imgs, norms, overlays = {}, {}, {}
         for ch in ("collagen", "cell", "texture"):
-            print(f"Loading channel '{ch}' for position '{pos}', timepoint {t}, z-slice {z}..., R: {current_R}")
+            print(f"Searching channel '{ch}' for position '{pos}', timepoint {t}, z-slice {z}, R={current_R!r}...", flush=True)
             f = self.image_lib.find_channel_file(ch, pos, t, current_R, override_keywords=channel_overrides.get(ch), match_all = (ch=="texture"))
+            print(f"Selected file for channel '{ch}': {f!r}", flush=True)
             img = None
             if f:
                 stack = self.image_lib.load_channel_stack(f)
+                #print(f"Loaded channel '{ch}' stack with shape {stack.shape}", flush=True)
                 img = extract_2d_slice(stack, t, z, self.user_t.get(), self.user_z.get())
+                #print(f"Extracted channel '{ch}' slice with shape {getattr(img, 'shape', None)}", flush=True)
             c = self.contrast_values[ch]
             imgs[ch] = img
             norms[ch] = normalize_for_display(img, c["low"], c["high"])
@@ -1258,6 +1274,60 @@ class CollagenViewerApp(tk.Tk):
 
         self.fig_img.tight_layout()
         self.canvas_img.draw_idle()
+        #print("Image refresh complete.", flush=True)
+
+    def _on_plot_point_pick(self, event):
+        if self.grouped_df is None or self.grouped_df.empty:
+            return
+        point_rows = self._plot_point_rows.get(event.artist)
+        if point_rows is None or not len(event.ind):
+            return
+
+        point_index = int(event.ind[0])
+        if point_index >= len(point_rows):
+            return
+        row = point_rows.iloc[point_index]
+        if pd.isna(row["timepoint"]):
+            return
+
+        data_timepoint = float(row["timepoint"])
+        position_timepoints = pd.to_numeric(
+            self.grouped_df.loc[
+                self.grouped_df["position"] == self.current_pos.get(), "timepoint"
+            ],
+            errors="coerce",
+        ).dropna()
+        one_based_timepoints = (
+            not position_timepoints.empty
+            and position_timepoints.min() >= 1
+            and position_timepoints.max() <= self.user_t.get()
+        )
+        image_timepoint = int(round(data_timepoint)) - int(one_based_timepoints)
+        image_timepoint = max(0, min(image_timepoint, self.user_t.get() - 1))
+
+        cell_id = clean_cell_id(row["cell"])
+        self.all_cells_var.set(False)
+        self.cell_listbox.selection_clear(0, tk.END)
+        for index in range(self.cell_listbox.size()):
+            if clean_cell_id(self.cell_listbox.get(index)) == cell_id:
+                self.cell_listbox.selection_set(index)
+                self.cell_listbox.see(index)
+                break
+
+        self.t_var.set(image_timepoint)
+        self.t_label.config(text=str(image_timepoint))
+        display_timepoint = (
+            str(int(data_timepoint))
+            if data_timepoint.is_integer()
+            else str(data_timepoint)
+        )
+        self.plot_selection_var.set(
+            f"Cell {cell_id} | dataframe timepoint {display_timepoint} "
+            f"(image index {image_timepoint}) | radius {row['mask_type']} | "
+            f"R {row['neighbor3d']} | value {row['value']:.6g}"
+        )
+        self._refresh_images()
+        self._refresh_plots()
 
     def _refresh_plots(self, event=None):
         if self.grouped_df is None or self.grouped_df.empty:
@@ -1276,6 +1346,7 @@ class CollagenViewerApp(tk.Tk):
         ]
 
         self.fig_plot.clear()
+        self._plot_point_rows = {}
 
         n_radii = len(self.radii)
         if n_radii == 0:
@@ -1303,14 +1374,16 @@ class CollagenViewerApp(tk.Tk):
                             label = f"Cell {cell_id}"
                             if len(R_values) > 1:
                                 label += f" ({R_val})"
-                            ax.plot(
+                            line, = ax.plot(
                                 df_cell["timepoint"],
                                 df_cell["value"],
                                 marker=".",
                                 linewidth=1.5,
                                 linestyle=ls,
                                 label=label,
+                                picker=5,
                             )
+                            self._plot_point_rows[line] = df_cell.reset_index(drop=True)
 
             ax.set_title(f"Radius: {r}", fontsize=10)
             ax.set_xlabel("Timepoint")
