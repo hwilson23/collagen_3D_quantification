@@ -59,13 +59,20 @@ DEFAULT_CHANNEL_KEYWORDS = {
     "collagen": "C1",
     "cell": "C2",
     "texture": "autoc,contr,corrm,corrp,cprom,cshad,denth,dissi,dvarh,energ,entro,homom,homop,idmnc,indnc,inf1h,inf2h,maxpr,savgh,senth,sosvh,svarh",
-    "R": "R1"
 }
+
+# {stem}_{feature}_3D_D{d}_R{r}_Q{q}[_raw].tif   (the GPU script writes N instead of R)
+TEXTURE_NAME = re.compile(
+    r'^(?P<stem>.+)_(?P<prop>[A-Za-z0-9]+)_3D_D(?P<d>\d+)_[RN](?P<r>\d+)_Q(?P<q>\d+)'
+    r'(?:_raw)?\.tiff?$', re.IGNORECASE)
+
+# Texture parameters: (dataframe column, short label)
+TEXTURE_PARAMS = [("distance3d", "D"), ("neighbor3d", "R"), ("bin_num3d", "Q")]
+PARAM_COLS = [col for col, _ in TEXTURE_PARAMS]
 
 DATAFRAME_MUST_CONTAIN = ["dataframe_wholemask_pos", "trackmate"]
 
-DROP_COLS = ['TotalImageArea', 'distance3d', 
-             'bin_num3d', 'roi', 'type']
+DROP_COLS = ['TotalImageArea', 'roi', 'type']
 
 FEATURE_PREFIXES = (
     "texture", "fibercount", "mean_", "median_", "std_", "n_", "z_depth",
@@ -90,6 +97,11 @@ def parse_keyword_field(text):
     if not text:
         return []
     return [kw.strip() for kw in text.split(",") if kw.strip()]
+
+
+def natural_key(text):
+    """Sorts D2 before D10."""
+    return [int(p) if p.isdigit() else p for p in re.split(r'(\d+)', str(text))]
 
 
 def find_position_in_text(text, position_keywords):
@@ -264,14 +276,11 @@ def split_feature_and_statistic(col, radii, texture_keywords=None):
     cleaned = "_".join(kept)
     return statistic, cleaned or text
 
-def build_long_dataframe(df_folder, position_keywords=None, radii=None, texture_keywords=None, R_keywords=None):
+def build_long_dataframe(df_folder, position_keywords=None, radii=None, texture_keywords=None):
     if position_keywords is None:
         position_keywords = DEFAULT_POSITION_KEYWORDS
     radii = radii or DEFAULT_RADII
     texture_keywords = texture_keywords or [kw for kw in DEFAULT_CHANNEL_KEYWORDS["texture"].split(",") if kw]
-    R_keywords = R_keywords or [kw for kw in DEFAULT_CHANNEL_KEYWORDS["R"].split(",") if kw]
-    print("R_keywords in build_long_dataframe:", R_keywords)
-    
 
     filelist = [
         f for f in os.listdir(df_folder)
@@ -298,7 +307,13 @@ def build_long_dataframe(df_folder, position_keywords=None, radii=None, texture_
     combined = pd.concat(all_frames, ignore_index=True)
     combined["position"] = combined["position"].astype(str)
 
-    id_candidates = ["image_name", "position", "timepoint", "concentration", "cell", "neighbor3d"]
+    # Always carry D, R and Q so different combinations are never averaged together
+    for col in PARAM_COLS:
+        if col not in combined.columns:
+            combined[col] = "-"
+        combined[col] = combined[col].fillna("-").astype(str)
+
+    id_candidates = ["image_name", "position", "timepoint", "concentration", "cell"] + PARAM_COLS
     id_vars = [c for c in id_candidates if c in combined.columns]
 
     # Use defaultdict to dynamically register any radius without triggering KeyErrors
@@ -343,13 +358,11 @@ def build_long_dataframe(df_folder, position_keywords=None, radii=None, texture_
     feature_stat = long["feature"].map(mapping)
     long[["statistic", "feature"]] = pd.DataFrame(feature_stat.tolist(), index=long.index)
 
-    group_cols = [c for c in ["position", "timepoint", "mask_type", "cell", "feature", "statistic","neighbor3d"] if c in long.columns]
+    group_cols = [c for c in ["position", "timepoint", "mask_type", "cell", "feature", "statistic"] + PARAM_COLS if c in long.columns]
     grouped = long.groupby(group_cols, as_index=False).agg(value=("value", "mean"))
 
     if "position" in grouped.columns:
         grouped["position"] = grouped["position"].astype(str)
-    if "neighbor3d" in grouped.columns:
-        grouped["neighbor3d"] = grouped["neighbor3d"].astype(str)
     if "cell" in grouped.columns:
         grouped["cell"] = grouped["cell"].apply(clean_cell_id)
     if "timepoint" in grouped.columns:
@@ -376,7 +389,6 @@ class ImageLibrary:
         self.channel_keywords = channel_keywords or {
             "collagen": [DEFAULT_CHANNEL_KEYWORDS["collagen"]],
             "cell": [DEFAULT_CHANNEL_KEYWORDS["cell"]],
-            "R": [DEFAULT_CHANNEL_KEYWORDS["R"]]
         }
 
         self.mask_files = []
@@ -391,12 +403,28 @@ class ImageLibrary:
                 if fn.lower().endswith((".tif", ".tiff")):
                     self.channel_files.append(os.path.join(root, fn))
 
+        # Texture maps are indexed separately, so a raw-channel keyword such as
+        # "C1" can never pick up a texture map computed from a C1 image.
+        candidates = list(self.channel_files)
         if texture_folder and os.path.isdir(texture_folder):
             for root, _, files in os.walk(texture_folder):
                 for fn in files:
-                    if fn.lower().endswith((".tif", ".tiff")):
-                        self.channel_files.append(os.path.join(root, fn))
+                    candidates.append(os.path.join(root, fn))
 
+        self.texture_files = []
+        for path in sorted(set(candidates)):
+            m = TEXTURE_NAME.match(os.path.basename(path))
+            if m:
+                self.texture_files.append({
+                    "path": path,
+                    "stem": m["stem"],
+                    "feature": m["prop"].lower(),
+                    "distance3d": f"D{int(m['d'])}",
+                    "neighbor3d": f"R{int(m['r'])}",
+                    "bin_num3d": f"Q{int(m['q'])}",
+                })
+        self.channel_files = [p for p in self.channel_files
+                              if not TEXTURE_NAME.match(os.path.basename(p))]
 
         self._mask_dirs = []
         for root, dirs, _ in os.walk(self.mask_folder_root):
@@ -414,7 +442,7 @@ class ImageLibrary:
             pos = find_position_in_text(path, self.position_keywords)
             if pos:
                 found.add(pos)
-        for path in self.mask_files:
+        for path in self.mask_files + [t["path"] for t in self.texture_files]:
             pos = find_position_in_text(path, self.position_keywords)
             if pos:
                 found.add(pos)
@@ -466,16 +494,35 @@ class ImageLibrary:
                     cells.add(clean_cell_id(m.group(1)))
         return sorted(cells, key=lambda x: int(x) if x.isdigit() else x)
 
-    def find_channel_file(self,channel,pos,timepoint,current_r,override_keywords=None,match_all=False):
-        
-        keywords = self.channel_keywords.get(channel, [])
-        #print(f"Default keywords for channel '{channel}': {keywords}")
+    def find_texture_file(self, pos, timepoint, feature, params):
+        """Exact match on feature, D, R, Q, position and timepoint, else None.
+        `params` maps dataframe columns to labels such as "D1"; "-" matches any."""
+        in_pos = [
+            t for t in self.texture_files
+            if not self.position_keywords
+            or find_position_in_text(t["path"], self.position_keywords) in (None, pos)
+        ]
+        matches = [
+            t for t in in_pos
+            if t["feature"] == feature.lower()
+            and all(params[c] in ("-", t[c]) for c in PARAM_COLS)
+        ]
+        # Prefer unnormalised maps if both "x" and "norm_x" exist
+        matches.sort(key=lambda t: t["stem"].startswith("norm_"))
+        if not matches:
+            return None
 
-        if override_keywords:
-            keywords = override_keywords
+        def tp_of(t):
+            return extract_timepoint_from_filename(t["stem"] + ".tif")
 
-        # Make a copy so we don't accidentally modify the original
-        keywords = list(keywords)
+        all_tps = [tp for tp in map(tp_of, in_pos) if tp is not None]
+        if len({t["stem"] for t in in_pos}) == 1 or not all_tps:
+            return matches[0]["path"]
+        target = int(timepoint) + (1 if min(all_tps) == 1 else 0)
+        return next((t["path"] for t in matches if tp_of(t) == target), None)
+
+    def find_channel_file(self, channel, pos, timepoint):
+        keywords = list(self.channel_keywords.get(channel, []))
 
         print(f"Final search keywords: {keywords}")
 
@@ -500,12 +547,8 @@ class ImageLibrary:
 
             base_l = os.path.basename(path).lower()
 
-            if match_all:
-                if keywords and all(_kw_in(base_l, k) for k in keywords):
-                    valid_paths.append(path)
-            else:
-                if any(_kw_in(base_l, k) for k in keywords):
-                    valid_paths.append(path)
+            if any(_kw_in(base_l, k) for k in keywords):
+                valid_paths.append(path)
 
         if not valid_paths:
             print("no valid path")
@@ -658,9 +701,11 @@ class CollagenViewerApp(tk.Tk):
         self.current_pos = tk.StringVar()
         self.current_feature = tk.StringVar()
         self.current_statistic = tk.StringVar(value="mean")
-        self.current_R = tk.StringVar(value="R1")
+        self.param_vars = {col: tk.StringVar() for col in PARAM_COLS}
+        self.param_all_vars = {col: tk.BooleanVar(value=False) for col in PARAM_COLS}
+        self.param_combos = {}
+        self.radius_enabled = {}
         self.all_cells_var = tk.BooleanVar(value=False)
-        self.all_R_var = tk.BooleanVar(value=False)
         self.z_var = tk.IntVar(value=0)
         self.t_var = tk.IntVar(value=0)
         self.plot_selection_var = tk.StringVar(value="")
@@ -704,7 +749,6 @@ class CollagenViewerApp(tk.Tk):
             "position_keywords": self.position_keyword_var.get(),
             "radii": self.radius_var.get(),
             "texture_keyword": self.texture_keyword_var.get(),
-            "R_keyword": self.R_keyword_var.get(),
         }
 
     def _apply_settings(self, settings):
@@ -719,7 +763,6 @@ class CollagenViewerApp(tk.Tk):
         self.position_keyword_var.set(settings.get("position_keywords", "Pos"))
         self.radius_var.set(settings.get("radii", ",".join(DEFAULT_RADII)))
         self.texture_keyword_var.set(settings.get("texture_keyword", DEFAULT_CHANNEL_KEYWORDS["texture"]))
-        self.R_keyword_var.set(settings.get("R_keyword", DEFAULT_CHANNEL_KEYWORDS["R"]))
 
     def load_settings(self):
         data = self._load_all_settings_file()
@@ -777,7 +820,6 @@ class CollagenViewerApp(tk.Tk):
         self.cell_keyword_var = tk.StringVar(value=DEFAULT_CHANNEL_KEYWORDS["cell"])
         self.position_keyword_var = tk.StringVar(value="Pos")
         self.texture_keyword_var = tk.StringVar(value=DEFAULT_CHANNEL_KEYWORDS["texture"])
-        self.R_keyword_var = tk.StringVar(value=DEFAULT_CHANNEL_KEYWORDS["R"])
         self.radius_var = tk.StringVar(value=",".join(DEFAULT_RADII))
 
         exp_frame = ttk.Frame(self.setup_frame)
@@ -836,10 +878,6 @@ class CollagenViewerApp(tk.Tk):
             "Texture keyword(s):", self.texture_keyword_var,
             "filename must contain this (case-insensitive; comma-separate for multiple)",
         )
-        make_keyword_row(
-            "R keyword (for texture radius):", self.R_keyword_var,
-            "eg. R1,R3",
-        )
 
         zt_frame = ttk.Frame(self.setup_frame)
         zt_frame.pack(pady=10)
@@ -871,7 +909,6 @@ class CollagenViewerApp(tk.Tk):
         cell_keywords = parse_keyword_field(self.cell_keyword_var.get())
         position_keywords = parse_keyword_field(self.position_keyword_var.get())
         texture_keywords = parse_keyword_field(self.texture_keyword_var.get())
-        R_keywords = parse_keyword_field(self.R_keyword_var.get())
         radius_keywords = parse_keyword_field(self.radius_var.get())
         if not mask_folder or not os.path.isdir(mask_folder):
             self.setup_status.config(text="Please choose a valid mask folder.")
@@ -894,9 +931,6 @@ class CollagenViewerApp(tk.Tk):
         if not texture_keywords:
             self.setup_status.config(text="Please enter at least one texture keyword.")
             return
-        if not R_keywords:
-            self.setup_status.config(text="Please enter at least one R keyword for texture radius.")
-            return
         self.save_settings()
         self.load_button.config(state="disabled")
         self.setup_status.config(foreground="black", text="Loading... this can take a while for large folders.")
@@ -906,7 +940,7 @@ class CollagenViewerApp(tk.Tk):
             target=self._load_worker,
             args=(mask_folder, channel_folder, texture_folder, df_folder,
                   collagen_keywords, cell_keywords,
-                  position_keywords, radius_keywords, texture_keywords, R_keywords),
+                  position_keywords, radius_keywords, texture_keywords),
             daemon=True,
         )
         worker.start()
@@ -914,11 +948,11 @@ class CollagenViewerApp(tk.Tk):
 
     def _load_worker(self, mask_folder, channel_folder, texture_folder, df_folder,
                      collagen_keywords, cell_keywords,
-                     position_keywords, radius_keywords, texture_keywords, R_keywords):
+                     position_keywords, radius_keywords, texture_keywords):
         
         try:
             grouped_df = build_long_dataframe(
-                df_folder, position_keywords=position_keywords, radii=radius_keywords, texture_keywords=texture_keywords, R_keywords=R_keywords
+                df_folder, position_keywords=position_keywords, radii=radius_keywords, texture_keywords=texture_keywords
             )
         except Exception as e:
             traceback.print_exc()
@@ -931,7 +965,6 @@ class CollagenViewerApp(tk.Tk):
                     "collagen": collagen_keywords,
                     "cell": cell_keywords,
                     "texture": texture_keywords,
-                    "neighbor3d": R_keywords
                 },
                 position_keywords=position_keywords,
                 radii=radius_keywords,
@@ -993,18 +1026,6 @@ class CollagenViewerApp(tk.Tk):
         self.stat_combo.grid(row=0, column=5, padx=5)
         self.stat_combo.bind("<<ComboboxSelected>>", self._refresh_plots)
 
-        ttk.Label(controls, text="R:").grid(row=0, column=6, sticky="w", padx=(20, 0))
-        self.R_combo = ttk.Combobox(controls, textvariable=self.current_R,
-                                    state="readonly", width=10)
-        self.R_combo.grid(row=0, column=7, padx=5)
-        self.R_combo.bind("<<ComboboxSelected>>", self._on_R_change)
-
-        self.all_R_check = ttk.Checkbutton(
-            controls, text="All R", variable=self.all_R_var,
-            command=self._on_all_R_toggle,
-        )
-        self.all_R_check.grid(row=0, column=7, padx=(80, 0))
-
         ttk.Label(controls, text="Cell(s):").grid(row=0, column=9, sticky="w", padx=(20, 0))
         cell_frame = ttk.Frame(controls)
         cell_frame.grid(row=0, column=10, padx=5)
@@ -1026,6 +1047,27 @@ class CollagenViewerApp(tk.Tk):
         ttk.Button(controls, text="Change folders...", command=self._reset_folders).grid(
             row=0, column=12, padx=(30, 0)
         )
+
+        param_frame = ttk.Frame(self.main_container, padding=(0, 4))
+        param_frame.pack(fill="x")
+        ttk.Label(param_frame, text="Texture parameters:").pack(side="left", padx=(0, 10))
+        self.param_combos = {}
+        for col, short in TEXTURE_PARAMS:
+            ttk.Label(param_frame, text=f"{short}:").pack(side="left")
+            combo = ttk.Combobox(param_frame, textvariable=self.param_vars[col],
+                                 state="readonly", width=6)
+            combo.pack(side="left", padx=(3, 3))
+            combo.bind("<<ComboboxSelected>>", self._on_param_change)
+            self.param_combos[col] = combo
+            ttk.Checkbutton(param_frame, text=f"Plot all {short}",
+                            variable=self.param_all_vars[col],
+                            command=self._refresh_plots).pack(side="left", padx=(0, 20))
+
+        ttk.Label(param_frame, text="Mask radius r:").pack(side="left", padx=(10, 5))
+        self.radius_enabled = {r: tk.BooleanVar(value=True) for r in self.radii}
+        for r in self.radii:
+            ttk.Checkbutton(param_frame, text=r, variable=self.radius_enabled[r],
+                            command=self._on_param_change).pack(side="left", padx=3)
 
         slider_frame = ttk.Frame(self.main_container, padding=(0, 4))
         slider_frame.pack(fill="x")
@@ -1113,15 +1155,7 @@ class CollagenViewerApp(tk.Tk):
             if features:
                 self.feature_combo.current(0)
         
-        if self.grouped_df is not None and "neighbor3d" in self.grouped_df.columns:
-            available = set(self.grouped_df["neighbor3d"].dropna().unique())
-            requested = parse_keyword_field(self.R_keyword_var.get())
-            R_values = [r for r in requested if r in available] or sorted(available)
-            self.R_combo["values"] = R_values
-            if R_values:
-                self.current_R.set(R_values[0])
-
-                self._on_position_change()
+        self._on_position_change()
 
     def _on_position_change(self, event=None):
         if not self.image_lib:
@@ -1136,6 +1170,7 @@ class CollagenViewerApp(tk.Tk):
         if cells:
             self.cell_listbox.select_set(0)
 
+        self._update_param_choices()
         self._refresh_images()
         self._refresh_plots()
 
@@ -1146,21 +1181,29 @@ class CollagenViewerApp(tk.Tk):
         self._refresh_plots()
 
     def _on_feature_change(self, event=None):
+        self._update_param_choices()
         self._refresh_images()
         self._refresh_plots()
 
-    def _on_R_change(self, event=None):
+    def _on_param_change(self, event=None):
         self._refresh_images()
         self._refresh_plots()
+
+    def _update_param_choices(self):
+        """Offer only the D, R and Q values present for this position and feature."""
+        df = self.grouped_df
+        df = df[(df["position"] == self.current_pos.get())
+                & (df["feature"] == self.current_feature.get())]
+        for col, combo in self.param_combos.items():
+            values = sorted(df[col].unique(), key=natural_key)
+            combo["values"] = values
+            if self.param_vars[col].get() not in values:
+                self.param_vars[col].set(values[0] if values else "")
 
     def _on_all_cells_toggle(self):
         if self.all_cells_var.get():
             self.cell_listbox.selection_clear(0, tk.END)
         self._refresh_images()
-        self._refresh_plots()
-
-    def _on_all_R_toggle(self):
-        self.R_combo.config(state="disabled" if self.all_R_var.get() else "readonly")
         self._refresh_plots()
 
     def _on_scale_change(self, val, var, label):
@@ -1213,22 +1256,30 @@ class CollagenViewerApp(tk.Tk):
             return []
         return [self.cell_listbox.get(i) for i in sel_indices]
 
-    def _get_selected_R_values(self):
-        if self.grouped_df is not None and "neighbor3d" in self.grouped_df.columns:
-            available = set(self.grouped_df["neighbor3d"].dropna().unique())
-        else:
-            available = set()
-        requested = parse_keyword_field(self.R_keyword_var.get())
-        allowed = [r for r in requested if r in available] or sorted(available)
+    def _selected_radii(self):
+        return [r for r in self.radii if self.radius_enabled[r].get()]
 
-        if self.all_R_var.get():
-            return allowed
-        current = self.current_R.get()
-        return [current] if current in allowed else allowed[:1]
+    def _selected_param_values(self, col):
+        if self.param_all_vars[col].get():
+            return list(self.param_combos[col]["values"])
+        return [self.param_vars[col].get()]
+
+    def _param_label(self, params):
+        return " ".join(params[c] for c in PARAM_COLS if params[c] != "-")
+
+    def _filter_data(self):
+        """Rows for the current position, feature, statistic and D/R/Q selection."""
+        df = self.grouped_df
+        keep = ((df["position"] == self.current_pos.get())
+                & (df["feature"] == self.current_feature.get())
+                & (df["statistic"] == self.current_statistic.get().lower()))
+        for col in PARAM_COLS:
+            keep &= df[col].isin(self._selected_param_values(col))
+        return df[keep]
 
     def _build_masks(self, pos, t, z, selected_cells):
         masks_by_radius = {}
-        for r in self.radii:
+        for r in self._selected_radii():
             combined_mask = None
             for c in selected_cells:
                 mf = self.image_lib.find_mask_file(pos, r, c)
@@ -1253,15 +1304,12 @@ class CollagenViewerApp(tk.Tk):
         t = self.t_var.get()
         z = self.z_var.get()
         current_feature = self.current_feature.get()
-        current_R = self.current_R.get()
-
-        texture_kw = [kw for kw in [current_feature, current_R] if kw]
-        channel_overrides = {"texture": texture_kw or None}
+        params = {col: self.param_vars[col].get() for col in PARAM_COLS}
 
         selected_cells = self._get_selected_cells()
         print(
             f"Image refresh state: position={pos!r}, timepoint={t}, z={z}, "
-            f"feature={current_feature!r}, R={current_R!r}, "
+            f"feature={current_feature!r}, params={params}, "
             f"selected_cells={len(selected_cells)}",
             flush=True,
         )
@@ -1272,8 +1320,10 @@ class CollagenViewerApp(tk.Tk):
         imgs, norms, overlays = {}, {}, {}
         self._loaded_files = {}
         for ch in ("collagen", "cell", "texture"):
-            print(f"Searching channel '{ch}' for position '{pos}', timepoint {t}, z-slice {z}, R={current_R!r}...", flush=True)
-            f = self.image_lib.find_channel_file(ch, pos, t, current_R, override_keywords=channel_overrides.get(ch), match_all = (ch=="texture"))
+            if ch == "texture":
+                f = self.image_lib.find_texture_file(pos, t, current_feature, params)
+            else:
+                f = self.image_lib.find_channel_file(ch, pos, t)
             print(f"Selected file for channel '{ch}': {f!r}", flush=True)
             self._loaded_files[ch] = f
             img = None
@@ -1358,30 +1408,29 @@ class CollagenViewerApp(tk.Tk):
         feat = self.current_feature.get()
         stat = self.current_statistic.get().lower()
         cells = self._get_selected_cells()
-        R_values = self._get_selected_R_values()
+        shown = {col: self.param_vars[col].get() for col in PARAM_COLS}
+        plotted = " ".join(
+            "/".join(v for v in self._selected_param_values(col) if v != "-")
+            for col in PARAM_COLS
+        )
 
         text = (f"{self.current_pos.get()} | t index {t} (dataframe t {data_t}) | "
                 f"z {self.z_var.get()} | {feat} {stat} | ")
-        if len(cells) == 1 and len(R_values) == 1:
-            rows = df[
-                (df["position"] == self.current_pos.get())
-                & (df["feature"] == feat)
-                & (df["statistic"] == stat)
-                & (df["neighbor3d"] == R_values[0])
-                & (df["cell"] == str(cells[0]))
-                & (df["timepoint"] == data_t)
-            ]
+        single = not any(len(self._selected_param_values(c)) > 1 for c in PARAM_COLS)
+        if len(cells) == 1 and single:
+            rows = self._filter_data()
+            rows = rows[(rows["cell"] == str(cells[0])) & (rows["timepoint"] == data_t)]
             values = dict(zip(rows["mask_type"], rows["value"]))
-            text += f"cell {cells[0]} | plot {R_values[0]} | " + ", ".join(
+            text += f"cell {cells[0]} | plot {plotted} | " + ", ".join(
                 f"{r}: {values[r]:.4g}" if r in values else f"{r}: no data"
-                for r in self.radii
+                for r in self._selected_radii()
             )
         else:
-            text += f"{len(cells)} cell(s) | plot {', '.join(R_values)}"
+            text += f"{len(cells)} cell(s) | plot {plotted}"
 
         texture_file = getattr(self, "_loaded_files", {}).get("texture")
         name = os.path.basename(texture_file) if texture_file else "none found"
-        text += f"\nTexture image ({self.current_R.get()}): {name}"
+        text += f"\nTexture image ({self._param_label(shown)}): {name}"
         self.plot_selection_var.set(text)
 
     def _on_plot_point_pick(self, event):
@@ -1410,6 +1459,10 @@ class CollagenViewerApp(tk.Tk):
                 self.cell_listbox.selection_set(index)
                 self.cell_listbox.see(index)
                 break
+
+        # Show the texture map belonging to the clicked line
+        for col in PARAM_COLS:
+            self.param_vars[col].set(row[col])
 
         self.t_var.set(image_timepoint)
         self.t_label.config(text=str(image_timepoint))
@@ -1457,7 +1510,8 @@ class CollagenViewerApp(tk.Tk):
         tooltip_text = (
             f"Timepoint: {display_timepoint}\n"
             f"Cell: {clean_cell_id(hovered_row['cell'])}\n"
-            f"Radius: {hovered_row['mask_type']} | R: {hovered_row['neighbor3d']}"
+            f"Radius: {hovered_row['mask_type']} | {self._param_label(hovered_row)}\n"
+            f"Value: {hovered_row['value']:.6g}"
         )
         figure_x, figure_y = self.fig_plot.transFigure.inverted().transform(
             (event.x, event.y)
@@ -1479,17 +1533,8 @@ class CollagenViewerApp(tk.Tk):
         if self.grouped_df is None or self.grouped_df.empty:
             return
 
-        pos = self.current_pos.get()
         feat = self.current_feature.get()
-        stat = self.current_statistic.get().lower()
-        R_values = self._get_selected_R_values()
-
-        df_pos_feat = self.grouped_df[
-            (self.grouped_df["position"] == pos) &
-            (self.grouped_df["feature"] == feat) &
-            (self.grouped_df["statistic"] == stat) &
-            (self.grouped_df["neighbor3d"].isin(R_values))
-        ]
+        df_selected = self._filter_data()
 
         self.fig_plot.clear()
         self._plot_point_rows = {}
@@ -1506,42 +1551,54 @@ class CollagenViewerApp(tk.Tk):
         )
         self._plot_hover_annotation.set_visible(False)
 
-        n_radii = len(self.radii)
-        if n_radii == 0:
+        radii = self._selected_radii()
+        if not radii:
             self.canvas_plot.draw_idle()
+            self._update_status()
             return
 
-        axes = self.fig_plot.subplots(1, n_radii, sharey=True)
-        if n_radii == 1:
-            axes = [axes]
+        axes = self.fig_plot.subplots(1, len(radii), sharey=True, squeeze=False)[0]
 
-        linestyles = ['-', '--', ':', '-.']
         selected_cells = self._get_selected_cells()
+        combos = sorted(
+            set(df_selected[PARAM_COLS].itertuples(index=False, name=None)),
+            key=lambda c: [natural_key(v) for v in c],
+        )
+        linestyles = ['-', '--', ':', '-.']
+        markers = ['.', 'x', '^', 's', '+']
+        handles = {}
 
-        for idx, r in enumerate(self.radii):
+        for idx, r in enumerate(radii):
             ax = axes[idx]
-            df_r = df_pos_feat[df_pos_feat["mask_type"] == r]
+            df_r = df_selected[df_selected["mask_type"] == r]
 
-            if not df_r.empty and selected_cells:
-                for r_idx, R_val in enumerate(R_values):
-                    df_R = df_r[df_r["neighbor3d"] == R_val]
-                    ls = linestyles[r_idx % len(linestyles)]
-                    for cell_id in selected_cells:
-                        df_cell = df_R[df_R["cell"] == str(cell_id)].sort_values("timepoint")
-                        if not df_cell.empty:
-                            label = f"Cell {cell_id}"
-                            if len(R_values) > 1:
-                                label += f" ({R_val})"
-                            line, = ax.plot(
-                                df_cell["timepoint"],
-                                df_cell["value"],
-                                marker=".",
-                                linewidth=1.5,
-                                linestyle=ls,
-                                label=label,
-                                picker=5,
-                            )
-                            self._plot_point_rows[line] = df_cell.reset_index(drop=True)
+            for combo_idx, combo in enumerate(combos):
+                params = dict(zip(PARAM_COLS, combo))
+                df_combo = df_r
+                for col, value in params.items():
+                    df_combo = df_combo[df_combo[col] == value]
+                for cell_idx, cell_id in enumerate(selected_cells):
+                    df_cell = df_combo[df_combo["cell"] == str(cell_id)].sort_values("timepoint")
+                    if df_cell.empty:
+                        continue
+                    label = f"Cell {cell_id}"
+                    if len(combos) > 1:
+                        label += f" ({self._param_label(params)})"
+                    # One cell: colour shows the D/R/Q combination.
+                    # Several cells: colour shows the cell, line style the combination.
+                    color_idx = combo_idx if len(selected_cells) == 1 else cell_idx
+                    line, = ax.plot(
+                        df_cell["timepoint"],
+                        df_cell["value"],
+                        color=f"C{color_idx % 10}",
+                        marker=markers[(combo_idx // len(linestyles)) % len(markers)],
+                        linewidth=1.5,
+                        linestyle=linestyles[combo_idx % len(linestyles)],
+                        label=label,
+                        picker=5,
+                    )
+                    handles.setdefault(label, line)
+                    self._plot_point_rows[line] = df_cell.reset_index(drop=True)
 
             ax.set_title(f"Radius: {r}", fontsize=10)
             ax.set_xlabel("Timepoint")
@@ -1549,11 +1606,17 @@ class CollagenViewerApp(tk.Tk):
                 ax.set_ylabel(feat, fontsize=9)
             ax.grid(True, linestyle=":", alpha=0.6)
 
-            n_lines = len(selected_cells) * max(1, len(R_values))
-            if 1 < n_lines <= 10:
-                ax.legend(fontsize="xx-small", loc="best")
+        right = 1.0
+        if 1 < len(handles) <= 24:
+            self.fig_plot.legend(handles.values(), handles.keys(),
+                                 fontsize="x-small", loc="center right")
+            right = 0.87
+        elif len(handles) > 24:
+            self.fig_plot.suptitle(
+                f"{len(handles)} lines: legend hidden, hover a point to identify it",
+                fontsize=9)
 
-        self.fig_plot.tight_layout()
+        self.fig_plot.tight_layout(rect=(0, 0, right, 1))
         self.canvas_plot.draw_idle()
         self._update_status()
 
