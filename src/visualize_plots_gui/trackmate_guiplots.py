@@ -33,6 +33,7 @@ from tkinter import ttk, filedialog
 from collections import defaultdict
 
 from matplotlib.figure import Figure
+from matplotlib.ticker import NullFormatter
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 # =====================================================================
@@ -510,22 +511,20 @@ class ImageLibrary:
             print("no valid path")
             return None
 
+        # target_t is the 0-based slider index. If the filenames start at 1
+        # (_t1, _t2, ...), slider 0 is file t1, slider 11 is file t12, etc.
+        by_tp = {}
         for path in valid_paths:
-            tp = extract_timepoint_from_filename(
-                os.path.basename(path)
-            )
-            if tp is not None and tp == target_t:
-                return path
+            tp = extract_timepoint_from_filename(os.path.basename(path))
+            if tp is not None:
+                by_tp.setdefault(tp, path)
 
-        for path in valid_paths:
-            tp = extract_timepoint_from_filename(
-                os.path.basename(path)
-            )
-            if tp is not None and tp == target_t + 1:
-                return path
+        # A single file (or unnumbered files) is treated as a whole time stack.
+        if len(valid_paths) == 1 or not by_tp:
+            return valid_paths[0]
 
-        print(valid_paths)
-        return valid_paths[0]
+        offset = 1 if min(by_tp) == 1 else 0
+        return by_tp.get(target_t + offset)
 
 
     def find_mask_file(self, pos, radius, cell):
@@ -573,19 +572,47 @@ class ImageLibrary:
 # IMAGE HELPERS
 # =====================================================================
 
-def normalize_for_display(img2d, p_low=2, p_high=98):
+def find_background_value(img2d):
+    """Returns the fill value of a masked texture map: the single value covering
+    more than 20% of the slice, or None if there is no such value."""
+    values, counts = np.unique(img2d[np.isfinite(img2d)], return_counts=True)
+    if values.size and counts.max() > 0.2 * img2d.size:
+        return values[counts.argmax()]
+    return None
+
+
+def contrast_limits(img2d, p_low=2, p_high=98, ignore_background=False):
+    """Returns (pixels used, lo, hi, background mask) for one slice."""
+    img2d = img2d.astype(float)
+    background = ~np.isfinite(img2d)
+    if ignore_background:
+        bg_value = find_background_value(img2d)
+        if bg_value is not None:
+            background |= img2d == bg_value
+    pixels = img2d[~background]
+    if pixels.size == 0:
+        return pixels, 0.0, 1.0, background
+    lo, hi = np.percentile(pixels, [p_low, p_high])
+    if hi <= lo:
+        hi = lo + 1
+    return pixels, lo, hi, background
+
+
+def normalize_for_display(img2d, p_low=2, p_high=98, ignore_background=False):
     if img2d is None:
         return np.zeros((100, 100))
     img2d = img2d.astype(float)
-    lo, hi = np.percentile(img2d, [p_low, p_high])
-    if hi <= lo:
-        hi = lo + 1
+    _, lo, hi, background = contrast_limits(img2d, p_low, p_high, ignore_background)
     out = np.clip((img2d - lo) / (hi - lo), 0, 1)
+    if ignore_background:
+        # Keep the lowest foreground values distinguishable from the background
+        out = 0.15 + 0.85 * out
+    out[background] = 0
     return out
 
 
 def build_overlay_rgb(background2d, masks_by_radius, radii_order, color_map,
-                      p_low=2, p_high=98):
+                      p_low=2, p_high=98, ignore_background=False):
     if background2d is None:
         mask_shape = next(
             (mask.shape for mask in masks_by_radius.values() if mask is not None),
@@ -595,7 +622,7 @@ def build_overlay_rgb(background2d, masks_by_radius, radii_order, color_map,
             return np.zeros((100, 100, 3))
         bg = np.zeros(mask_shape, dtype=float)
     else:
-        bg = normalize_for_display(background2d, p_low, p_high)
+        bg = normalize_for_display(background2d, p_low, p_high, ignore_background)
 
     rgb = np.stack([bg, bg, bg], axis=-1)
 
@@ -1058,7 +1085,7 @@ class CollagenViewerApp(tk.Tk):
         main_paned.pack(fill="both", expand=True, pady=5)
 
         img_frame = ttk.Frame(main_paned)
-        main_paned.add(img_frame, weight=1)
+        main_paned.add(img_frame, weight=2)
 
         self.fig_img = Figure(figsize=(12, 4), dpi=100)
         self.canvas_img = FigureCanvasTkAgg(self.fig_img, master=img_frame)
@@ -1243,10 +1270,12 @@ class CollagenViewerApp(tk.Tk):
         print(f"Mask overlays built for radii: {list(masks_by_radius)}", flush=True)
 
         imgs, norms, overlays = {}, {}, {}
+        self._loaded_files = {}
         for ch in ("collagen", "cell", "texture"):
             print(f"Searching channel '{ch}' for position '{pos}', timepoint {t}, z-slice {z}, R={current_R!r}...", flush=True)
             f = self.image_lib.find_channel_file(ch, pos, t, current_R, override_keywords=channel_overrides.get(ch), match_all = (ch=="texture"))
             print(f"Selected file for channel '{ch}': {f!r}", flush=True)
+            self._loaded_files[ch] = f
             img = None
             if f:
                 stack = self.image_lib.load_channel_stack(f)
@@ -1255,12 +1284,15 @@ class CollagenViewerApp(tk.Tk):
                 #print(f"Extracted channel '{ch}' slice with shape {getattr(img, 'shape', None)}", flush=True)
             c = self.contrast_values[ch]
             imgs[ch] = img
-            norms[ch] = normalize_for_display(img, c["low"], c["high"])
+            is_texture = ch == "texture"
+            norms[ch] = normalize_for_display(img, c["low"], c["high"], is_texture)
             overlays[ch] = build_overlay_rgb(img, masks_by_radius, self.radii, self.radius_colors,
-                                            p_low=c["low"], p_high=c["high"])
+                                            p_low=c["low"], p_high=c["high"],
+                                            ignore_background=is_texture)
 
         self.fig_img.clear()
-        axes = self.fig_img.subplots(1, 6)
+        grid = self.fig_img.add_gridspec(2, 6, height_ratios=[3, 1])
+        axes = [self.fig_img.add_subplot(grid[0, i]) for i in range(6)]
         panels = [
             (norms["collagen"], "Collagen Raw", False),
             (norms["cell"], "Cell Raw", False),
@@ -1270,13 +1302,87 @@ class CollagenViewerApp(tk.Tk):
             (overlays["texture"], "Texture Overlay", True),
         ]
         for ax, (data, title, _) in zip(axes, panels):
-            ax.imshow(data, cmap=None if _ else "gray")
+            # Fixed vmin/vmax so matplotlib does not re-stretch the contrast
+            ax.imshow(data, cmap=None if _ else "gray", vmin=0, vmax=1)
             ax.set_title(title, fontsize=10)
             ax.axis("off")
 
+        for i, ch in enumerate(("collagen", "cell", "texture")):
+            self._draw_histogram(self.fig_img.add_subplot(grid[1, i]), ch, imgs[ch])
+
         self.fig_img.tight_layout()
         self.canvas_img.draw_idle()
+        self._update_status()
         #print("Image refresh complete.", flush=True)
+
+    def _draw_histogram(self, ax, channel, img):
+        """Intensity histogram of the displayed slice with the contrast limits."""
+        selected = channel == self.contrast_channel_var.get().lower()
+        c = self.contrast_values[channel]
+        title = f"{channel.title()}: {c['low']:.1f}-{c['high']:.1f}%"
+        ax.set_title(title, fontsize=8, fontweight="bold" if selected else "normal")
+        ax.tick_params(labelsize=7)
+        if img is None:
+            ax.text(0.5, 0.5, "no file", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=8)
+            return
+
+        pixels, lo, hi, _ = contrast_limits(
+            img, c["low"], c["high"], ignore_background=channel == "texture"
+        )
+        if pixels.size == 0:
+            return
+        ax.hist(pixels, bins=128, color="0.5", log=True)
+        ax.yaxis.set_minor_formatter(NullFormatter())
+        ax.axvline(lo, color="tab:blue", linewidth=1.2)
+        ax.axvline(hi, color="tab:red", linewidth=1.2)
+        ax.set_xlabel(f"min shown {lo:.3g} | max shown {hi:.3g}", fontsize=7)
+
+    def _data_timepoint_offset(self):
+        """1 if the dataframe timepoints for this position start at 1, else 0."""
+        timepoints = pd.to_numeric(
+            self.grouped_df.loc[
+                self.grouped_df["position"] == self.current_pos.get(), "timepoint"
+            ],
+            errors="coerce",
+        ).dropna()
+        return int(not timepoints.empty and timepoints.min() == 1)
+
+    def _update_status(self):
+        """Rebuilds the status line from the current state of every control."""
+        if self.grouped_df is None or self.grouped_df.empty:
+            return
+        df = self.grouped_df
+        t = self.t_var.get()
+        data_t = t + self._data_timepoint_offset()
+        feat = self.current_feature.get()
+        stat = self.current_statistic.get().lower()
+        cells = self._get_selected_cells()
+        R_values = self._get_selected_R_values()
+
+        text = (f"{self.current_pos.get()} | t index {t} (dataframe t {data_t}) | "
+                f"z {self.z_var.get()} | {feat} {stat} | ")
+        if len(cells) == 1 and len(R_values) == 1:
+            rows = df[
+                (df["position"] == self.current_pos.get())
+                & (df["feature"] == feat)
+                & (df["statistic"] == stat)
+                & (df["neighbor3d"] == R_values[0])
+                & (df["cell"] == str(cells[0]))
+                & (df["timepoint"] == data_t)
+            ]
+            values = dict(zip(rows["mask_type"], rows["value"]))
+            text += f"cell {cells[0]} | plot {R_values[0]} | " + ", ".join(
+                f"{r}: {values[r]:.4g}" if r in values else f"{r}: no data"
+                for r in self.radii
+            )
+        else:
+            text += f"{len(cells)} cell(s) | plot {', '.join(R_values)}"
+
+        texture_file = getattr(self, "_loaded_files", {}).get("texture")
+        name = os.path.basename(texture_file) if texture_file else "none found"
+        text += f"\nTexture image ({self.current_R.get()}): {name}"
+        self.plot_selection_var.set(text)
 
     def _on_plot_point_pick(self, event):
         if self.grouped_df is None or self.grouped_df.empty:
@@ -1293,18 +1399,7 @@ class CollagenViewerApp(tk.Tk):
             return
 
         data_timepoint = float(row["timepoint"])
-        position_timepoints = pd.to_numeric(
-            self.grouped_df.loc[
-                self.grouped_df["position"] == self.current_pos.get(), "timepoint"
-            ],
-            errors="coerce",
-        ).dropna()
-        one_based_timepoints = (
-            not position_timepoints.empty
-            and position_timepoints.min() >= 1
-            and position_timepoints.max() <= self.user_t.get()
-        )
-        image_timepoint = int(round(data_timepoint)) - int(one_based_timepoints)
+        image_timepoint = int(round(data_timepoint)) - self._data_timepoint_offset()
         image_timepoint = max(0, min(image_timepoint, self.user_t.get() - 1))
 
         cell_id = clean_cell_id(row["cell"])
@@ -1318,16 +1413,6 @@ class CollagenViewerApp(tk.Tk):
 
         self.t_var.set(image_timepoint)
         self.t_label.config(text=str(image_timepoint))
-        display_timepoint = (
-            str(int(data_timepoint))
-            if data_timepoint.is_integer()
-            else str(data_timepoint)
-        )
-        self.plot_selection_var.set(
-            f"Cell {cell_id} | dataframe timepoint {display_timepoint} "
-            f"(image index {image_timepoint}) | radius {row['mask_type']} | "
-            f"R {row['neighbor3d']} | value {row['value']:.6g}"
-        )
         self._refresh_images()
         self._refresh_plots()
 
@@ -1470,6 +1555,7 @@ class CollagenViewerApp(tk.Tk):
 
         self.fig_plot.tight_layout()
         self.canvas_plot.draw_idle()
+        self._update_status()
 
 
 if __name__ == "__main__":
