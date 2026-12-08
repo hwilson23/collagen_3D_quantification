@@ -7,11 +7,60 @@ import pandas as pd
 import tifffile as tiff
 import itertools
 import re
+from functools import lru_cache
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
 from config import PATHS, PARAMS, MASK_RADII_UM, EXPERIMENT
 
 datasetname = EXPERIMENT
+
+# {stem}_{feature}_3D_D{d}_R{r}_Q{q}[_raw].tif   (the GPU script writes N instead of R)
+TEXTURE_NAME = re.compile(
+    r'^(?P<stem>.+)_(?P<prop>[A-Za-z0-9]+)_3D_D(?P<d>\d+)_[RN](?P<r>\d+)_Q(?P<q>\d+)'
+    r'(?:_raw)?\.tiff?$', re.IGNORECASE)
+
+
+@lru_cache(maxsize=1)
+def open_collagen_stack(path):
+    """
+    Open the collagen mask stack, memory-mapped when the file allows it.
+    is_ome=False reads the pages of this file itself, ignoring OME metadata
+    that may still describe the original acquisition.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Collagen mask image not found: {path}")
+    with tiff.TiffFile(path, is_ome=False) as tf:
+        series = tf.series[0]
+        if series.dataoffset is None:   # compressed or non-contiguous
+            stack = series.asarray()
+        else:
+            stack = np.memmap(path, dtype=tf.byteorder + series.dtype.char, mode="r",
+                              offset=series.dataoffset, shape=series.shape)
+    print(f"Collagen mask stack {os.path.basename(path)}: shape {stack.shape}")
+    return stack
+
+
+@lru_cache(maxsize=2)
+def load_collagen_foreground(path, timepoint, zyx_shape):
+    """
+    Boolean (Y, X, Z) array for one 0-based timepoint: True where the collagen
+    mask image is > 0. Accepts a (T, Z, Y, X) stack or a (T*Z, Y, X) page stack.
+    """
+    stack = open_collagen_stack(path)
+    z, y, x = zyx_shape
+    if stack.ndim == 4 and stack.shape[1:] == zyx_shape:
+        frames = stack
+    elif stack.ndim == 3 and stack.shape[1:] == (y, x) and stack.shape[0] % z == 0:
+        frames = stack.reshape(-1, z, y, x)
+    else:
+        raise ValueError(
+            f"Collagen mask shape {stack.shape} does not fit texture maps of "
+            f"shape (Z, Y, X) = {zyx_shape}")
+    if not 0 <= timepoint < frames.shape[0]:
+        raise ValueError(
+            f"Texture map needs timepoint index {timepoint}, but the collagen "
+            f"mask has {frames.shape[0]} timepoints")
+    return np.moveaxis(np.asarray(frames[timepoint]) > 0, 0, -1)
 
 
 def radius_tag(inner_radius_um, outer_radius_um):
@@ -105,7 +154,9 @@ def reshape_texture(df):
     return pivotdf
 
 def compute_stats(pixels):
-    pixels = pixels[pixels > 0]
+    # The caller selects voxels with the collagen mask, so zeros and negative
+    # texture values are real data and are kept.
+    pixels = pixels[np.isfinite(pixels)]
 
     if len(pixels) == 0:
         return {
@@ -120,18 +171,35 @@ def compute_stats(pixels):
         "texture3d_std": np.std(pixels),
     }
 
-def image_stats_glcm3D(pos, imagepath, mask_paths_dict, stackstats):
+def image_stats_glcm3D(pos, imagepath, mask_paths_dict, stackstats, collagen_path):
     
-    nospace_name = os.path.basename(imagepath).replace(" ", "")
+    filename = os.path.basename(imagepath)
+    parsed = TEXTURE_NAME.match(filename)
+    nospace_name = filename.replace(" ", "")
+    texture_info = {
+        "image_name": parsed["stem"].replace(" ", ""),
+        "texture_type": parsed["prop"],
+        "distance3d": f"D{parsed['d']}",
+        "neighbor3d": f"R{parsed['r']}",
+        "bin_num3d": f"Q{parsed['q']}",
+    }
 
     img = tiff.imread(imagepath, out='memmap')
     img = np.moveaxis(img, 0, -1)
-    
-
-    idx = nospace_name.find("3D")
-    
     timepoint = int(re.search(r'_t(\d+)', nospace_name).group(1))-1  # Adjusted for zero-based indexing
     #timepoint= int(re.search(r'CH01_(\d+)', nospace_name).group(1))-1
+
+    y, x, z = img.shape
+    collagen = load_collagen_foreground(collagen_path, timepoint, (z, y, x))
+
+    # The GLCM code writes 0 outside its input mask, so nonzero texture outside
+    # the collagen mask means the mask or timepoint does not match this map.
+    nonzero = np.count_nonzero(img)
+    if nonzero:
+        outside = np.count_nonzero(img[~collagen]) / nonzero
+        if outside > 0.01:
+            print(f"WARNING: {filename}: {outside:.1%} of nonzero texture voxels are "
+                  f"outside the collagen mask (timepoint index {timepoint})")
 
     # Load masks
     masks = {}
@@ -165,19 +233,15 @@ def image_stats_glcm3D(pos, imagepath, mask_paths_dict, stackstats):
         # Whole image stats
         # -----------------------------------
     #stats = compute_stats(currentim)
-    stats = compute_stats(img)
+    stats = compute_stats(img[collagen])
 
     imgstats = {
         #"slice": z + 1,
-        "image_name": nospace_name[:idx-7],
-        "timepoint": int(re.search(r'_t(\d+)', nospace_name).group(1))-1,
+        "timepoint": timepoint,
         #"timepoint": int(re.search(r'CH01_(\d+)', nospace_name).group(1))-1,
         "mask_type": "full",
-        "texture_type": nospace_name.split('_')[-6],
         #"position": re.search(r'Pos(\d+)',pos).group(1),
-        "distance3d": nospace_name.split('_')[-4],
-        "neighbor3d": nospace_name.split('_')[-3],
-        "bin_num3d": nospace_name.split('_')[-2],
+        **texture_info,
         "cell": "full",
         **stats
     }
@@ -193,7 +257,7 @@ def image_stats_glcm3D(pos, imagepath, mask_paths_dict, stackstats):
             current_mask = data["mask_stack"]
             #masked_pixels = currentim[current_mask > 0]
             #print("FILE:", imgstats["image_name"], "| img:", img.shape, img.dtype, "| mask:", current_mask.shape)
-            masked_pixels = img[current_mask > 0]
+            masked_pixels = img[collagen & (current_mask > 0)]
             stats = compute_stats(masked_pixels)
 
             if re.search(r'Pos(\d+)', pos) is not None:
@@ -203,14 +267,10 @@ def image_stats_glcm3D(pos, imagepath, mask_paths_dict, stackstats):
             imgstats = {
                 #"slice": z + 1,
                 "cell": data["cell"],
-                "image_name": nospace_name[:idx-7],
                 "timepoint": data["timepoint"],
                 "mask_type": mask_type,
-                "texture_type": nospace_name.split('_')[-6],
                 "position": positiontag,
-                "distance3d": nospace_name.split('_')[-4],
-                "neighbor3d": nospace_name.split('_')[-3],
-                "bin_num3d": nospace_name.split('_')[-2],
+                **texture_info,
                 **stats
             }
 
@@ -219,20 +279,26 @@ def image_stats_glcm3D(pos, imagepath, mask_paths_dict, stackstats):
 
     return stackstats
 
-def process_img_folder(pos, folder, mask_paths, is_3d):
+def process_img_folder(pos, folder, mask_paths, is_3d, collagen_path):
     stackstats = []
     if is_3d ==0:
         print("3d glcm required")
         stats = None
     elif is_3d ==1:
-        for file in os.listdir(folder):
+        stats = None
+        # sorted: maps from the same input stack are adjacent, so its mask is reused
+        for file in sorted(os.listdir(folder)):
             if pos in file and file.endswith((".tif",".tiff")):
+                if not TEXTURE_NAME.match(file):
+                    print(f"Skipping {file}: not a texture map filename")
+                    continue
                 full = os.path.join(folder,file)
                 stats = image_stats_glcm3D(
                                     pos,
                                     full,
                                     mask_paths,
-                                    stackstats
+                                    stackstats,
+                                    collagen_path
                                 )
         if stats is None:
             print(f"No matching files found for position {pos} in folder {folder}.")
@@ -243,7 +309,9 @@ def find_identical_columns(df):
     identical_groups = []
     checked = set()
     
-    for col1, col2 in itertools.combinations(df.columns, 2):
+    # Never collapse texture columns: two features or radii can have equal values
+    candidates = [c for c in df.columns if not str(c).startswith("texture")]
+    for col1, col2 in itertools.combinations(candidates, 2):
         if col1 in checked or col2 in checked:
             continue
         # Compare row-by-row, ignoring NaNs
@@ -296,7 +364,12 @@ if __name__ == "__main__":
 
         mask_paths = build_mask_paths(pos, PATHS["masks"], MASK_RADII_UM)
 
-        dftexture3D = pd.concat([dftexture3D, process_img_folder(pos, str(PATHS["texture3d"]), mask_paths, is_3d=1)], ignore_index=True)
+        # For several positions, write {pos} in place of "Pos0" in collagen_mask_path
+        collagen_path = PATHS["collagen_mask"].replace("{pos}", pos)
+        if len(PARAMS["stacks"]) > 1 and "{pos}" not in PATHS["collagen_mask"]:
+            raise ValueError("collagen_mask_path needs {pos} when there are several positions")
+
+        dftexture3D = pd.concat([dftexture3D, process_img_folder(pos, str(PATHS["texture3d"]), mask_paths, is_3d=1, collagen_path=collagen_path)], ignore_index=True)
         
     dftexture3D = reshape_texture(dftexture3D)
 

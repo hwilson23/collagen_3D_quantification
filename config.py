@@ -27,6 +27,8 @@ PATHS = {
     "ctfire_out":        _sel / " ",
     "ctfire_results":    _sel / " ",
     "texture3d":         Path(_cfg["glcm"]["outpath_ts"]),#_sel / "20260519_stained_analysis\\output_bksub_texture3D_wnuc_kernelredo",
+    # Collagen mask stack (all timepoints in one file): voxels > 0 are collagen.
+    "collagen_mask":     _cfg["glcm"]["collagen_mask_path"],
     "ctfire_results_ep": _base_ep / " ",
     "texture2d_ep":      _base_ep / " ",
 }

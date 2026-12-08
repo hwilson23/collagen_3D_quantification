@@ -41,6 +41,7 @@
     "outpath_TOP": "",
     "folder_ts":   "G:\\FluorescentCollagen\\20261111_flucol_fbstreated\\flucol_fastprot_2mg_fbstreated\\flucol_10permedia_800_40x_1\\maskapplied_timeseries_stacks",
     "outpath_ts":  "G:\\FluorescentCollagen\\20261111_flucol_fbstreated\\flucol_fastprot_2mg_fbstreated\\output_bksub_texture3d_231newscript",
+    "collagen_mask_path": "G:\\FluorescentCollagen\\20261111_flucol_fbstreated\\flucol_fastprot_2mg_fbstreated\\flucol_10permedia_800_40x_1\\maskapptri_ch2col_flucol_10permedia_800_40x_1_MMStack_Pos0.ome-1.tif",
     "folder_gpu":  "",
     "outpath_gpu": "",
 
