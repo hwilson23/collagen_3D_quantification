@@ -17,7 +17,14 @@ WHAT IT DOES
 4. Plots feature values over time for selected cells and radii.
 """
 
+import faulthandler
+# Native crashes (access violation, out-of-memory in a C library) kill Python without a
+# traceback. faulthandler writes the Python stack at the moment of the crash to this file.
+_FAULT_LOG = open("gui_crash_faulthandler.log", "w")
+faulthandler.enable(file=_FAULT_LOG, all_threads=True)
+import math
 import os
+import sys
 import re
 import traceback
 import threading
@@ -211,35 +218,36 @@ def extract_2d_slice(stack, t_idx, z_idx, expected_t=1, expected_z=1):
 # DATA LOADING (dataframes)
 # =====================================================================
 
+def _norm_radius(label):
+    """Lower-case a radius label and drop a trailing unit ('um' or 'px'),
+    so 'r200um', 'dil10to20px' and 'dil10to20' compare equal to their bare forms."""
+    return re.sub(r'(?:um|px)$', '', str(label).lower())
+
+
 def get_mask_from_colname(col, radii):
     """Extracts the radius mask group from column names safely.
 
-    Recognizes both solid-sphere labels ("r200um") and shell/doughnut
-    labels ("r150to200um") produced by trackmate_shell_masks.py.
+    Recognizes old sphere/shell labels ("r200um", "r150to200um") and the dilated
+    Cellpose labels ("dil10px", "dil10to20px"), with or without the unit suffix.
     """
     col_lower = col.lower()
 
-    # 1. Match against user-specified radii (longest first to avoid r10 matching r100,
-    #    and to avoid "r200um" matching inside "r200to250um")
-    sorted_radii = sorted(radii, key=len, reverse=True)
+    # 1. Match against user-specified radii (longest first so e.g. dil10 can't match
+    #    inside dil100). The unit suffix (um/px) is optional on both sides.
+    sorted_radii = sorted(radii, key=lambda r: len(_norm_radius(r)), reverse=True)
     for r in sorted_radii:
-        pattern = rf'(?:^|_){re.escape(r.lower())}(?:_|$)'
+        pattern = rf'(?:^|_){re.escape(_norm_radius(r))}(?:um|px)?(?:_|$)'
         if re.search(pattern, col_lower):
             return r
 
-    # 2. Match auto-detected _r<number>(to<number>)?(um)? patterns against user radii,
-    #    case-insensitively. Handles both "r200um" and "r150to200um" style tags.
-    m = re.search(r'_(r\d+(?:to\d+)?)(?:um)?(?:_|$)', col_lower)
+    # 2. Auto-detect a radius tag in the column name and match it against user radii.
+    m = re.search(r'(?:^|_)((?:r|dil)\d+(?:to\d+)?)(?:um|px)?(?:_|$)', col_lower)
     if m:
         detected = m.group(1)
         for r in radii:
-            # Compare against the radius label with any trailing "um" stripped too,
-            # so "r200um" (detected) still matches a user radius of "r200um".
-            r_norm = r.lower()[:-2] if r.lower().endswith('um') else r.lower()
-            if r_norm == detected or r.lower() == detected:
+            if _norm_radius(r) == detected:
                 return r
-        #print(f"Warning: Detected radius '{detected}' in column '{col}' does not match any user-specified radii {radii}.")
-        return None  # Return None if no match found
+        return None  # Radius tag present but not one of the user's radii
 
     if "full" in col_lower:
         return "full"
@@ -258,9 +266,9 @@ def split_feature_and_statistic(col, radii, texture_keywords=None):
     stat_terms = {"mean", "median", "std"}
     statistic = next((p for p in parts if p in stat_terms), "mean")
 
-    radius_terms = {r.lower() for r in radii}
-    # Matches both "r200um" (solid sphere) and "r150to200um" (shell) style tags.
-    radius_pattern = re.compile(r'^r\d+(?:to\d+)?(?:um)?$')
+    radius_terms = {_norm_radius(r) for r in radii}
+    # Matches "r200um", "r150to200um", "dil10px", "dil10to20px" style tags.
+    radius_pattern = re.compile(r'^(?:r|dil)\d+(?:to\d+)?(?:um|px)?$')
 
     # Only strip generic structural tags — NOT the property name itself
     boilerplate = {"texture", "texture3d", "masked"}
@@ -269,7 +277,7 @@ def split_feature_and_statistic(col, radii, texture_keywords=None):
     for p in parts:
         if not p or p in stat_terms or p in boilerplate:
             continue
-        if p in radius_terms or radius_pattern.match(p):
+        if _norm_radius(p) in radius_terms or radius_pattern.match(p):
             continue
         kept.append(p)
 
@@ -322,12 +330,16 @@ def build_long_dataframe(df_folder, position_keywords=None, radii=None, texture_
     for r in radii:
         mask_groups[r] = []
 
+    unmatched_cols = []
     for col in combined.columns:
         if col in id_vars:
             continue
         if not col.startswith(FEATURE_PREFIXES):
             continue
         mask_type = get_mask_from_colname(col, radii)
+        if mask_type is None:
+            unmatched_cols.append(col)
+            continue
         if mask_type == "full":
             continue
         mask_groups[mask_type].append(col)
@@ -344,7 +356,15 @@ def build_long_dataframe(df_folder, position_keywords=None, radii=None, texture_
         long_frames.append(temp)
 
     if not long_frames:
-        raise ValueError("No recognizable feature columns found in the CSVs.")
+        tags = sorted({m.group(1) for c in unmatched_cols
+                       for m in [re.search(r'(?:^|_)((?:r|dil)\d+(?:to\d+)?(?:um|px)?)(?:_|$)', c.lower())] if m})
+        raise ValueError(
+            "No recognizable feature columns found in the CSVs.\n"
+            f"Radius labels you entered: {list(radii)}\n"
+            f"Radius tags found in column names: {tags or 'none'}\n"
+            f"Example columns: {list(combined.columns)[:12]}\n"
+            f"({len(unmatched_cols)} columns had a radius tag that matches none of your labels.) "
+            "Set the 'Radius label(s)' field to the tags shown above.")
 
     long = pd.concat(long_frames, ignore_index=True)
     long["value"] = pd.to_numeric(long["value"], errors="coerce")
@@ -595,20 +615,36 @@ class ImageLibrary:
 
         return os.path.join(folder, chosen)
 
+    # Max stacks kept in the cache. Memory-mapped stacks cost almost no RAM, but a
+    # stack that had to be read fully (compressed TIFF) can be several GB, so the
+    # cache is bounded and the oldest entries are dropped first.
+    CACHE_MAX_ENTRIES = 8
+
     def _read_cached(self, path, reader):
-        if path not in self._cache:
-            self._cache[path] = reader(path)
-        return self._cache[path]
+        if path in self._cache:
+            self._cache[path] = self._cache.pop(path)   # mark as most recently used
+            return self._cache[path]
+        value = reader(path)
+        self._cache[path] = value
+        while len(self._cache) > self.CACHE_MAX_ENTRIES:
+            self._cache.pop(next(iter(self._cache)))
+        return value
+
+    @staticmethod
+    def _open_stack(path):
+        """Memory-map the TIFF when possible so only the slices that are displayed are
+        read from disk (a full T x Z x Y x X mask can be several GB). Falls back to a
+        normal read for compressed / non-contiguous files."""
+        try:
+            return np.squeeze(tiff.memmap(path, mode="r"))
+        except Exception:
+            return np.squeeze(np.asarray(tiff.imread(path)))
 
     def load_channel_stack(self, path):
-        def reader(p):
-            return np.squeeze(np.asarray(tiff.imread(p)))
-        return self._read_cached(path, reader)
+        return self._read_cached(path, self._open_stack)
 
     def load_mask_stack(self, path):
-        def reader(p):
-            return np.squeeze(np.asarray(tiff.imread(p)))
-        return self._read_cached(path, reader)
+        return self._read_cached(path, self._open_stack)
 
 
 # =====================================================================
@@ -1328,18 +1364,25 @@ class CollagenViewerApp(tk.Tk):
             self._loaded_files[ch] = f
             img = None
             if f:
+                print(f"  [{ch}] opening stack...", flush=True)
                 stack = self.image_lib.load_channel_stack(f)
+                print(f"  [{ch}] stack: shape={getattr(stack, 'shape', None)}, "
+                      f"dtype={getattr(stack, 'dtype', None)}, "
+                      f"memmap={isinstance(stack, np.memmap)}", flush=True)
                 #print(f"Loaded channel '{ch}' stack with shape {stack.shape}", flush=True)
                 img = extract_2d_slice(stack, t, z, self.user_t.get(), self.user_z.get())
                 #print(f"Extracted channel '{ch}' slice with shape {getattr(img, 'shape', None)}", flush=True)
+            print(f"  [{ch}] slice: shape={getattr(img, 'shape', None)}", flush=True)
             c = self.contrast_values[ch]
             imgs[ch] = img
             is_texture = ch == "texture"
             norms[ch] = normalize_for_display(img, c["low"], c["high"], is_texture)
+            print(f"  [{ch}] normalized", flush=True)
             overlays[ch] = build_overlay_rgb(img, masks_by_radius, self.radii, self.radius_colors,
                                             p_low=c["low"], p_high=c["high"],
                                             ignore_background=is_texture)
 
+        print("  channels done; drawing figure...", flush=True)
         self.fig_img.clear()
         grid = self.fig_img.add_gridspec(2, 6, height_ratios=[3, 1])
         axes = [self.fig_img.add_subplot(grid[0, i]) for i in range(6)]
@@ -1352,41 +1395,78 @@ class CollagenViewerApp(tk.Tk):
             (overlays["texture"], "Texture Overlay", True),
         ]
         for ax, (data, title, _) in zip(axes, panels):
+            print(f"  imshow '{title}': shape={getattr(data, 'shape', None)}, "
+                  f"dtype={getattr(data, 'dtype', None)}, "
+                  f"min={np.nanmin(data):.4g}, max={np.nanmax(data):.4g}", flush=True)
             # Fixed vmin/vmax so matplotlib does not re-stretch the contrast
             ax.imshow(data, cmap=None if _ else "gray", vmin=0, vmax=1)
             ax.set_title(title, fontsize=10)
             ax.axis("off")
 
         for i, ch in enumerate(("collagen", "cell", "texture")):
-            self._draw_histogram(self.fig_img.add_subplot(grid[1, i]), ch, imgs[ch])
+            print(f"  histogram '{ch}'...", flush=True)
+            try:
+                self._draw_histogram(self.fig_img.add_subplot(grid[1, i]), ch, imgs[ch])
+            except Exception:
+                print(f"  histogram '{ch}' FAILED:", flush=True)
+                traceback.print_exc(file=sys.stdout)
+                sys.stdout.flush()
 
+        print("  panels + histograms drawn; layout...", flush=True)
         self.fig_img.tight_layout()
         self.canvas_img.draw_idle()
+        print("  image figure done; updating status...", flush=True)
         self._update_status()
+        print("  image refresh complete.", flush=True)
         #print("Image refresh complete.", flush=True)
 
     def _draw_histogram(self, ax, channel, img):
         """Intensity histogram of the displayed slice with the contrast limits."""
-        selected = channel == self.contrast_channel_var.get().lower()
-        c = self.contrast_values[channel]
-        title = f"{channel.title()}: {c['low']:.1f}-{c['high']:.1f}%"
-        ax.set_title(title, fontsize=8, fontweight="bold" if selected else "normal")
-        ax.tick_params(labelsize=7)
-        if img is None:
-            ax.text(0.5, 0.5, "no file", ha="center", va="center",
-                    transform=ax.transAxes, fontsize=8)
-            return
+        def step(msg):
+            print(f"    hist[{channel}] {msg}", flush=True)
 
-        pixels, lo, hi, _ = contrast_limits(
-            img, c["low"], c["high"], ignore_background=channel == "texture"
-        )
-        if pixels.size == 0:
-            return
-        ax.hist(pixels, bins=128, color="0.5", log=True)
-        ax.yaxis.set_minor_formatter(NullFormatter())
-        ax.axvline(lo, color="tab:blue", linewidth=1.2)
-        ax.axvline(hi, color="tab:red", linewidth=1.2)
-        ax.set_xlabel(f"min shown {lo:.3g} | max shown {hi:.3g}", fontsize=7)
+        # If anything below hangs, dump every thread's Python stack to the crash log
+        faulthandler.dump_traceback_later(20, repeat=False, file=_FAULT_LOG)
+        try:
+            selected = channel == self.contrast_channel_var.get().lower()
+            c = self.contrast_values[channel]
+            title = f"{channel.title()}: {c['low']:.1f}-{c['high']:.1f}%"
+            ax.set_title(title, fontsize=8, fontweight="bold" if selected else "normal")
+            ax.tick_params(labelsize=7)
+            step("title/ticks set")
+            if img is None:
+                ax.text(0.5, 0.5, "no file", ha="center", va="center",
+                        transform=ax.transAxes, fontsize=8)
+                return
+
+            pixels, lo, hi, _ = contrast_limits(
+                img, c["low"], c["high"], ignore_background=channel == "texture"
+            )
+            step(f"contrast limits: {pixels.size} px, lo={lo:.4g}, hi={hi:.4g}")
+            if pixels.size == 0:
+                return
+
+            # Bin with numpy and draw one step line: much lighter than ax.hist(), which
+            # creates one bar patch per bin, and immune to log-scale bar-bottom issues.
+            pixels = np.ascontiguousarray(pixels, dtype=np.float64)
+            counts, edges = np.histogram(pixels, bins=128)
+            step("binned")
+            # Plain-Python log (128 values) and a simple Line2D instead of numpy's log ufunc
+            # and a filled patch: both crashed natively on some Windows/numpy builds.
+            step(f"max count {int(counts.max())}")
+            heights = [math.log1p(float(cnt)) for cnt in counts]
+            step("log computed")
+            centers = [0.5 * (float(edges[i]) + float(edges[i + 1])) for i in range(len(heights))]
+            ax.plot(centers, heights, drawstyle="steps-mid", color="0.4", linewidth=1.0)
+            ax.set_ylim(0, max(heights) * 1.05 if heights and max(heights) > 0 else 1)
+            ax.set_ylabel("log(1+count)", fontsize=7)
+            step("drawn")
+            ax.axvline(lo, color="tab:blue", linewidth=1.2)
+            ax.axvline(hi, color="tab:red", linewidth=1.2)
+            ax.set_xlabel(f"min shown {lo:.3g} | max shown {hi:.3g}", fontsize=7)
+            step("done")
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
     def _data_timepoint_offset(self):
         """1 if the dataframe timepoints for this position start at 1, else 0."""
@@ -1532,6 +1612,7 @@ class CollagenViewerApp(tk.Tk):
     def _refresh_plots(self, event=None):
         if self.grouped_df is None or self.grouped_df.empty:
             return
+        print("Refreshing plots...", flush=True)
 
         feat = self.current_feature.get()
         df_selected = self._filter_data()

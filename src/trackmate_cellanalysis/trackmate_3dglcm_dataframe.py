@@ -2,7 +2,6 @@ import os
 import sys
 from pathlib import Path
 import numpy as np
-from numpy.f2py import main
 import pandas as pd
 import tifffile as tiff
 import itertools
@@ -10,7 +9,7 @@ import re
 from functools import lru_cache
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
-from config import PATHS, PARAMS, MASK_RADII_UM, EXPERIMENT
+from config import PATHS, PARAMS, DILATION_PX, EXPERIMENT
 
 datasetname = EXPERIMENT
 
@@ -63,26 +62,27 @@ def load_collagen_foreground(path, timepoint, zyx_shape):
     return np.moveaxis(np.asarray(frames[timepoint]) > 0, 0, -1)
 
 
-def radius_tag(inner_radius_um, outer_radius_um):
+def radius_tag(inner_px, outer_px):
     """
-    Reproduce the exact folder/tag naming used by trackmate_shell_masks.py:
-        r{outer}um           for a solid sphere (inner_radius_um == 0)
-        r{inner}to{outer}um  for a shell/doughnut mask
+    Reproduce the exact folder/tag naming used by trackmatecsv_3dmask.py (_rad_tag):
+        dil{outer}px           solid dilation (inner == 0)
+        dil{inner}to{outer}px  ring between inner and outer pixels
     """
-    if inner_radius_um and inner_radius_um > 0:
-        return f"r{int(inner_radius_um)}to{int(outer_radius_um)}um"
-    return f"r{int(outer_radius_um)}um"
+    fmt = lambda v: f"{v:g}"
+    if inner_px and inner_px > 0:
+        return f"dil{fmt(inner_px)}to{fmt(outer_px)}px"
+    return f"dil{fmt(outer_px)}px"
 
 
-def build_mask_paths(pos, masks_root, shell_radii_um):
+def build_mask_paths(pos, masks_root, dilation_px):
     """
     Build the {radius_tag: folder_path} dict for a given position from
-    config.MASK_RADII_UM, matching the per-cell mask folders written by
-    trackmate_shell_masks.py (masks3d_per_cell_{pos}_{radius_tag}).
+    config.DILATION_PX ((inner_px, outer_px) pairs), matching the per-cell mask
+    folders written by trackmatecsv_3dmask.py (masks3d_per_cell_{pos}_{radius_tag}).
     """
     mask_paths = {}
-    for inner_um, outer_um in shell_radii_um:
-        tag = radius_tag(inner_um, outer_um)
+    for inner_px, outer_px in dilation_px:
+        tag = radius_tag(inner_px, outer_px)
         mask_paths[tag] = str(masks_root / f"masks3d_per_cell_{pos}_{tag}")
     return mask_paths
 
@@ -362,7 +362,7 @@ if __name__ == "__main__":
     for pos in PARAMS["stacks"]: 
         print(f"Processing position: {pos}")
 
-        mask_paths = build_mask_paths(pos, PATHS["masks"], MASK_RADII_UM)
+        mask_paths = build_mask_paths(pos, PATHS["masks"], DILATION_PX)
 
         # For several positions, write {pos} in place of "Pos0" in collagen_mask_path
         collagen_path = PATHS["collagen_mask"].replace("{pos}", pos)
